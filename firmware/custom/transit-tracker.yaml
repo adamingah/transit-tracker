@@ -1,0 +1,81 @@
+# Stock Transit Tracker firmware + bedtime dimming + night-sky idle animation.
+# Keep idle_sky.h in the same folder as this file.
+substitutions:
+  day_brightness: "100%"
+  night_brightness: "30%"
+  dim_hour: "23"      # 11 PM (24-hour clock)
+  brighten_hour: "6"  # 6 AM
+
+packages:
+  transit_tracker: github://EastsideUrbanism/transit-tracker/firmware/transit-tracker.yaml@v3.3.4
+
+esphome:
+  includes:
+    - idle_sky.h
+
+globals:
+  - id: checked_since_boot
+    type: bool
+    restore_value: false
+    initial_value: "false"
+
+time:
+  - id: !extend sntp_time
+    on_time:
+      - seconds: 0
+        minutes: 0
+        hours: ${dim_hour}
+        then:
+          - script.execute: apply_brightness
+      - seconds: 0
+        minutes: 0
+        hours: ${brighten_hour}
+        then:
+          - script.execute: apply_brightness
+    # Also set the right level once after a reboot, when the clock first syncs.
+    # Later syncs are ignored so they don't undo a manual button press.
+    on_time_sync:
+      - if:
+          condition:
+            lambda: return !id(checked_since_boot);
+          then:
+            - globals.set:
+                id: checked_since_boot
+                value: "true"
+            - script.execute: apply_brightness
+
+script:
+  - id: apply_brightness
+    then:
+      - if:
+          condition:
+            lambda: |-
+              const int h = id(sntp_time).now().hour;
+              const int dim = ${dim_hour}, bright = ${brighten_hour};
+              return dim < bright ? (h >= dim && h < bright) : (h >= dim || h < bright);
+          then:
+            # If you already turned the display off, leave it off.
+            - if:
+                condition:
+                  light.is_on: display_brightness
+                then:
+                  - light.turn_on:
+                      id: display_brightness
+                      brightness: ${night_brightness}
+                      transition_length: 5s
+          else:
+            - light.turn_on:
+                id: display_brightness
+                brightness: ${day_brightness}
+                transition_length: 5s
+
+display:
+  - id: !extend matrix
+    pages:
+      - id: !extend transit_schedule
+        lambda: |-
+          if (idle_sky::is_idle(id(tracker), id(sntp_time).now().is_valid())) {
+            idle_sky::draw_sky(it, millis());
+          } else {
+            id(tracker).draw_schedule();
+          }
