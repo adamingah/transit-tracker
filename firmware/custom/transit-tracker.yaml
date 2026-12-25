@@ -1,81 +1,205 @@
-# Stock Transit Tracker firmware + bedtime dimming + night-sky idle animation.
-# Keep idle_sky.h in the same folder as this file.
-substitutions:
-  day_brightness: "100%"
-  night_brightness: "30%"
-  dim_hour: "23"      # 11 PM (24-hour clock)
-  brighten_hour: "6"  # 6 AM
-
+# Stock Transit Tracker firmware + night dimming + animated night scenes.
+# Keep the .h files in the same folder as this file.
+#
+# Dimming, the night scene and the location can all be changed over Wi-Fi, from the
+# configurator app or the tracker's own web page. The values here are only the defaults.
 packages:
   transit_tracker: github://EastsideUrbanism/transit-tracker/firmware/transit-tracker.yaml@v3.3.4
 
 esphome:
   includes:
+    - night_scenes.h
+    - night_dimming.h
     - idle_sky.h
 
 globals:
-  - id: checked_since_boot
+  # The dimming state last applied: 0 day, 1 night, -1 not applied yet. Brightness only changes
+  # when this does, so the buttons on the tracker keep working in between.
+  - id: applied_night
+    type: int
+    restore_value: false
+    initial_value: "-1"
+  - id: scene_preview_until
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  # Whether the preview shows the Night Scene setting or the one picked in Preview Scene.
+  - id: previewing_setting
     type: bool
     restore_value: false
-    initial_value: "false"
+    initial_value: "true"
 
-time:
-  - id: !extend sntp_time
-    on_time:
-      - seconds: 0
-        minutes: 0
-        hours: ${dim_hour}
-        then:
-          - script.execute: apply_brightness
-      - seconds: 0
-        minutes: 0
-        hours: ${brighten_hour}
-        then:
-          - script.execute: apply_brightness
-    # Also set the right level once after a reboot, when the clock first syncs.
-    # Later syncs are ignored so they don't undo a manual button press.
-    on_time_sync:
-      - if:
-          condition:
-            lambda: return !id(checked_since_boot);
-          then:
-            - globals.set:
-                id: checked_since_boot
-                value: "true"
-            - script.execute: apply_brightness
+select:
+  # Keep the order in step with night_dimming.h.
+  - platform: template
+    id: dimming_mode
+    name: "Dimming"
+    icon: "mdi:theme-light-dark"
+    entity_category: "config"
+    optimistic: true
+    restore_value: true
+    initial_option: "Fixed times"
+    options:
+      - "Fixed times"
+      - "Sunset to sunrise"
+      - "Never"
+    on_value:
+      - script.execute: dimming_changed
+  # What to show when nothing is running. Keep the order in step with night_scenes.h.
+  - platform: template
+    id: night_scene
+    name: "Night Scene"
+    icon: "mdi:weather-night"
+    entity_category: "config"
+    optimistic: true
+    restore_value: true
+    initial_option: "Shuffle"
+    options: &scene_names
+      - "Shuffle"
+      - "Clear sky"
+      - "Rainy window"
+      - "City train"
+      - "Drifting clouds"
+      - "Mountain lake"
+      - "Snowy cabin"
+      - "Seattle skyline"
+      - "Neon city"
+      - "Market street"
+  # Shows a scene for 30 seconds, even while trains are running, without changing the setting above.
+  - platform: template
+    id: preview_scene
+    name: "Preview Scene"
+    icon: "mdi:eye"
+    entity_category: "config"
+    optimistic: true
+    options: *scene_names
+    set_action:
+      - lambda: |-
+          id(previewing_setting) = false;
+          id(scene_preview_until) = (millis() + 30000) | 1;
+
+number:
+  - &dimming_number
+    platform: template
+    id: dim_time
+    name: "Dim Time"
+    icon: "mdi:clock-outline"
+    entity_category: "config"
+    unit_of_measurement: "min"  # minutes after midnight
+    optimistic: true
+    restore_value: true
+    initial_value: 1380  # 11 PM
+    min_value: 0
+    max_value: 1439
+    step: 1
+    on_value:
+      - script.execute: dimming_changed
+  - <<: *dimming_number
+    id: brighten_time
+    name: "Brighten Time"
+    initial_value: 360  # 6 AM
+  - <<: *dimming_number
+    id: day_brightness
+    name: "Day Brightness"
+    icon: "mdi:brightness-7"
+    unit_of_measurement: "%"
+    initial_value: 100
+    min_value: 1
+    max_value: 100
+  - <<: *dimming_number
+    id: night_brightness
+    name: "Night Brightness"
+    icon: "mdi:brightness-4"
+    unit_of_measurement: "%"
+    initial_value: 30
+    min_value: 1
+    max_value: 100
+  # Only used to work out sunset and sunrise. The nearest city is close enough.
+  - <<: *dimming_number
+    id: latitude
+    name: "Latitude"
+    icon: "mdi:latitude"
+    unit_of_measurement: "°"
+    initial_value: 47.6
+    min_value: -90
+    max_value: 90
+    step: 0.1
+  - <<: *dimming_number
+    id: longitude
+    name: "Longitude"
+    icon: "mdi:longitude"
+    unit_of_measurement: "°"
+    initial_value: -122.3
+    min_value: -180
+    max_value: 180
+    step: 0.1
+
+# Shows the chosen scene for 30 seconds, even while trains are running.
+button:
+  - platform: template
+    id: preview_night_scene
+    name: "Preview Night Scene"
+    icon: "mdi:eye"
+    entity_category: "config"
+    on_press:
+      - lambda: |-
+          id(previewing_setting) = true;
+          id(scene_preview_until) = (millis() + 30000) | 1;
+
+interval:
+  - interval: 10s
+    then:
+      - script.execute: check_dimming
 
 script:
-  - id: apply_brightness
+  # Waits for a burst of changes to finish, then applies them together.
+  - id: dimming_changed
+    mode: restart
     then:
-      - if:
-          condition:
-            lambda: |-
-              const int h = id(sntp_time).now().hour;
-              const int dim = ${dim_hour}, bright = ${brighten_hour};
-              return dim < bright ? (h >= dim && h < bright) : (h >= dim || h < bright);
-          then:
-            # If you already turned the display off, leave it off.
-            - if:
-                condition:
-                  light.is_on: display_brightness
-                then:
-                  - light.turn_on:
-                      id: display_brightness
-                      brightness: ${night_brightness}
-                      transition_length: 5s
-          else:
-            - light.turn_on:
-                id: display_brightness
-                brightness: ${day_brightness}
-                transition_length: 5s
+      - delay: 1s
+      - lambda: |-
+          // Leave the display off if it was turned off by hand.
+          if (id(applied_night) != -1 && !id(display_brightness).remote_values.is_on())
+            return;
+          id(applied_night) = -1;
+          id(check_dimming).execute();
+  - id: check_dimming
+    then:
+      - lambda: |-
+          const auto now = id(sntp_time).now();
+          if (!now.is_valid())
+            return;
+          const int night = night_dimming::should_dim(
+              night_dimming::Mode(id(dimming_mode).active_index().value_or(0)), now.hour * 60 + now.minute,
+              int(id(dim_time).state), int(id(brighten_time).state), now.timestamp, id(latitude).state, id(longitude).state);
+          if (night == id(applied_night))
+            return;
+          id(applied_night) = night;
+          // At nightfall, a display that is already off stays off.
+          if (night && !id(display_brightness).remote_values.is_on())
+            return;
+          auto call = id(display_brightness).turn_on();
+          call.set_brightness((night ? id(night_brightness).state : id(day_brightness).state) / 100.0f);
+          call.set_transition_length(5000);
+          call.perform();
 
 display:
   - id: !extend matrix
+    # Other pages, such as the update screen, rely on the display being cleared for them.
+    on_page_change:
+      - then:
+          - lambda: "idle_sky::end_scene(*id(matrix));"
     pages:
       - id: !extend transit_schedule
         lambda: |-
-          if (idle_sky::is_idle(id(tracker), id(sntp_time).now().is_valid())) {
-            idle_sky::draw_sky(it, millis());
+          const auto now = id(sntp_time).now();
+          const bool preview = id(scene_preview_until) != 0 && int32_t(id(scene_preview_until) - millis()) > 0;
+          if (!preview)
+            id(scene_preview_until) = 0;
+          if ((preview && now.is_valid()) || idle_sky::is_idle(id(tracker), now.is_valid())) {
+            const auto choice = preview && !id(previewing_setting) ? id(preview_scene).active_index() : id(night_scene).active_index();
+            idle_sky::draw_scene(it, choice.value_or(0), now, millis());
           } else {
+            idle_sky::end_scene(it);
             id(tracker).draw_schedule();
           }

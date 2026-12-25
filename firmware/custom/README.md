@@ -4,12 +4,12 @@ A personal variant of the stock [Transit Tracker](https://github.com/EastsideUrb
 
 ## What's different
 
-- **Night sky:** shows a crescent moon and twinkling stars instead of "No upcoming departures/arrivals". Network and server problems still show their normal messages.
-- **Bedtime dimming:** fades the display to 30% at 11 PM and back to 100% at 6 AM. If you turned the display off, it stays off at 11 PM, but the 6 AM change turns it back on.
+- **Night scenes:** shows a scene instead of "No upcoming departures/arrivals": clear sky, rainy window, city train, drifting clouds, mountain lake, snowy cabin, Seattle skyline, neon city or market street. It shuffles to a different one each night, or you can pick one. The moon follows the real moon's phase. Network and server problems still show their normal messages.
+- **Dimming:** dims at set times (11 PM to 6 AM by default), from sunset to sunrise, or never. Day and night brightness are adjustable. If you turned the display off, it stays off when night starts, but the morning change turns it back on.
 
-The stock firmware files are unchanged. `transit-tracker.yaml` in this folder loads the official v3.3.4 configuration as a package and adds to it; `idle_sky.h` draws the sky and must stay in the same folder.
+Change these on the tracker's own web page, at `http://<tracker-ip>`, or in the Mac app. Sunset is worked out on the tracker from the Latitude and Longitude settings, which start at Seattle.
 
-To change the hours or brightness, edit `substitutions` at the top of `transit-tracker.yaml`. The time zone is the stock setting, `America/Los_Angeles`.
+The stock firmware files are unchanged. `transit-tracker.yaml` in this folder loads the official v3.3.4 configuration as a package and adds to it. `idle_sky.h`, `night_scenes.h` and `night_dimming.h` must stay in the same folder. The time zone is the stock setting, `America/Los_Angeles`.
 
 ## Installing
 
