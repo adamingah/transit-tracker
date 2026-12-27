@@ -3,6 +3,9 @@
 #
 # Dimming, the night scene and the location can all be changed over Wi-Fi, from the
 # configurator app or the tracker's own web page. The values here are only the defaults.
+substitutions:
+  project_version: "2.0.0"
+
 packages:
   transit_tracker: github://EastsideUrbanism/transit-tracker/firmware/transit-tracker.yaml@v3.3.4
 
@@ -11,6 +14,18 @@ esphome:
     - night_scenes.h
     - night_dimming.h
     - idle_sky.h
+    - tracker_profiles.h
+    - live_feeds.h
+
+# Looks for updates in this project's releases, never the stock ones, which would replace this build.
+# The app and the tracker's web page can install them; Auto-Update does it by itself.
+http_request:
+  buffer_size_rx: 4096  # GitHub's download links are long
+  buffer_size_tx: 4096
+
+update:
+  - id: !extend update_http_request
+    source: https://github.com/adamingah/transit-tracker/releases/latest/download/manifest.json
 
 globals:
   # The dimming state last applied: 0 day, 1 night, -1 not applied yet. Brightness only changes
@@ -19,6 +34,17 @@ globals:
     type: int
     restore_value: false
     initial_value: "-1"
+  - id: alerts_due
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: weather_due
+    type: uint32_t
+    restore_value: false
+    initial_value: "0"
+  - id: alerts_for
+    type: std::string
+    restore_value: false
   - id: scene_preview_until
     type: uint32_t
     restore_value: false
@@ -65,6 +91,9 @@ select:
       - "Seattle skyline"
       - "Neon city"
       - "Market street"
+      - "Holiday lights"
+      - "Fireworks"
+      - "Halloween"
   # Shows a scene for 30 seconds, even while trains are running, without changing the setting above.
   - platform: template
     id: preview_scene
@@ -78,7 +107,103 @@ select:
           id(previewing_setting) = false;
           id(scene_preview_until) = (millis() + 30000) | 1;
 
+switch:
+  # Shows the matching scene on Halloween, in December, and for New Year's and July 4.
+  - &option_switch
+    platform: template
+    id: holiday_scenes
+    name: "Holiday Scenes"
+    icon: "mdi:party-popper"
+    entity_category: "config"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  # Adds rain or snow to the outdoor scenes when it's falling at the Latitude and Longitude below.
+  # Asks open-meteo.com every 15 minutes while on.
+  - <<: *option_switch
+    id: real_weather
+    name: "Real Weather"
+    icon: "mdi:weather-partly-rainy"
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: id(weather_due) = millis();
+  # Scrolls disruptions to the routes on display. Sound Transit and King County Metro only.
+  - <<: *option_switch
+    id: service_alerts
+    name: "Service Alerts"
+    icon: "mdi:alert-outline"
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: id(alerts_due) = millis();
+
+text:
+  # Other sets of routes that take over on a schedule. See tracker_profiles.h for the format of the
+  # first one of each pair; the second has the same format as schedule_config.
+  - &profile_text
+    platform: template
+    id: profile_1
+    name: "Profile 1"
+    icon: "mdi:calendar-clock"
+    entity_category: "config"
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 60
+    on_value:
+      - script.execute: profiles_changed
+  - <<: *profile_text
+    id: profile_1_routes
+    name: "Profile 1 Routes"
+    max_length: 255
+  - <<: *profile_text
+    id: profile_2
+    name: "Profile 2"
+  - <<: *profile_text
+    id: profile_2_routes
+    name: "Profile 2 Routes"
+    max_length: 255
+  # The USB connection can't read or set numbers, so they are all repeated here as one line of text.
+  - platform: template
+    id: number_settings
+    name: "Number Settings"
+    icon: "mdi:numeric"
+    entity_category: "config"
+    mode: text
+    optimistic: true
+    set_action:
+      - lambda: |-
+          number::Number *const all[] = {id(dim_time), id(brighten_time), id(day_brightness), id(night_brightness),
+                                         id(latitude), id(longitude), id(leave_alert)};
+          const char *at = x.c_str();
+          for (auto *n : all) {
+            char *end;
+            const float value = strtof(at, &end);
+            if (end == at)
+              break;
+            if (value != n->state)
+              n->make_call().set_value(value).perform();
+            at = *end == ',' ? end + 1 : end;
+          }
+
+text_sensor:
+  - platform: template
+    id: service_alert_text
+    name: "Service Alert"
+    icon: "mdi:alert-outline"
+
 number:
+  # Trips turn amber when they are this close. 0 is off.
+  - platform: template
+    id: leave_alert
+    name: "Leave Alert"
+    icon: "mdi:run-fast"
+    entity_category: "config"
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 30
+    step: 1
   - &dimming_number
     platform: template
     id: dim_time
@@ -150,8 +275,64 @@ interval:
   - interval: 10s
     then:
       - script.execute: check_dimming
+      - script.execute: check_profile
+  - interval: 1s
+    then:
+      - lambda: |-
+          char numbers[64];
+          snprintf(numbers, sizeof(numbers), "%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.0f", id(dim_time).state, id(brighten_time).state,
+                   id(day_brightness).state, id(night_brightness).state, id(latitude).state, id(longitude).state, id(leave_alert).state);
+          if (id(number_settings).state != numbers)
+            id(number_settings).publish_state(numbers);
+
+          // Alerts every 10 minutes, weather every 15, retried after a restart or a change of routes.
+          const auto now = id(sntp_time).now();
+          const uint32_t t = millis();
+          const std::string &routes = idle_sky::TrackerAccess::schedule(id(tracker));
+          if (routes != id(alerts_for)) {
+            id(alerts_for) = routes;
+            id(alerts_due) = millis();
+          }
+          const bool alerts = id(service_alerts).state && int32_t(t - id(alerts_due)) >= 0;
+          const bool weather = id(real_weather).state && int32_t(t - id(weather_due)) >= 0;
+          if ((alerts || weather) && now.is_valid() && network::is_connected() && !live_feeds::busy) {
+            if (alerts)
+              id(alerts_due) = t + 600000;
+            if (weather)
+              id(weather_due) = t + 900000;
+            live_feeds::refresh({alerts, weather, live_feeds::parse_schedule(routes), int64_t(now.timestamp), id(latitude).state, id(longitude).state});
+          }
+          std::string alert;
+          if (id(service_alerts).state) {
+            std::lock_guard<std::mutex> lock(live_feeds::mutex);
+            alert = live_feeds::alert_result;
+          }
+          if (!id(service_alert_text).has_state() || alert != id(service_alert_text).state)
+            id(service_alert_text).publish_state(alert);
 
 script:
+  - id: profiles_changed
+    mode: restart
+    then:
+      - delay: 1s
+      - script.execute: check_profile
+  # Swaps in the routes of the profile whose time it is, or the everyday ones.
+  - id: check_profile
+    then:
+      - lambda: |-
+          const auto now = id(sntp_time).now();
+          if (!now.is_valid())
+            return;
+          std::string routes = id(schedule_config).state;
+          for (auto &p : {std::make_pair(id(profile_1), id(profile_1_routes)), std::make_pair(id(profile_2), id(profile_2_routes))})
+            if (!p.second->state.empty() && tracker_profiles::is_active(p.first->state, now.day_of_week - 1, now.hour * 60 + now.minute)) {
+              routes = p.second->state;
+              break;
+            }
+          if (routes == idle_sky::TrackerAccess::schedule(id(tracker)))
+            return;
+          id(tracker).set_schedule_string(routes);
+          id(tracker).reconnect("route profile changed");
   # Waits for a burst of changes to finish, then applies them together.
   - id: dimming_changed
     mode: restart
@@ -198,8 +379,18 @@ display:
             id(scene_preview_until) = 0;
           if ((preview && now.is_valid()) || idle_sky::is_idle(id(tracker), now.is_valid())) {
             const auto choice = preview && !id(previewing_setting) ? id(preview_scene).active_index() : id(night_scene).active_index();
-            idle_sky::draw_scene(it, choice.value_or(0), now, millis());
+            int weather = night_scenes::DRY;
+            if (id(real_weather).state) {
+              std::lock_guard<std::mutex> lock(live_feeds::mutex);
+              weather = live_feeds::weather_result;
+            }
+            idle_sky::draw_scene(it, choice.value_or(0), now, millis(), !preview && id(holiday_scenes).state, weather);
           } else {
             idle_sky::end_scene(it);
             id(tracker).draw_schedule();
+            if (now.is_valid() && network::is_connected() && !id(tracker)->status_has_error()) {
+              if (id(leave_alert).state > 0)
+                idle_sky::TrackerAccess::draw_leave_alerts(it, id(tracker), int(id(leave_alert).state), now.timestamp);
+              idle_sky::draw_alert(it, id(pixolletta), id(service_alert_text).state, millis());
+            }
           }
