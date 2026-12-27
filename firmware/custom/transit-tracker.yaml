@@ -4,7 +4,7 @@
 # Dimming, the night scene and the location can all be changed over Wi-Fi, from the
 # configurator app or the tracker's own web page. The values here are only the defaults.
 substitutions:
-  project_version: "2.0.0"
+  project_version: "2.0.1"
 
 packages:
   transit_tracker: github://EastsideUrbanism/transit-tracker/firmware/transit-tracker.yaml@v3.3.4
@@ -387,10 +387,14 @@ display:
             idle_sky::draw_scene(it, choice.value_or(0), now, millis(), !preview && id(holiday_scenes).state, weather);
           } else {
             idle_sky::end_scene(it);
-            id(tracker).draw_schedule();
-            if (now.is_valid() && network::is_connected() && !id(tracker)->status_has_error()) {
-              if (id(leave_alert).state > 0)
-                idle_sky::TrackerAccess::draw_leave_alerts(it, id(tracker), int(id(leave_alert).state), now.timestamp);
-              idle_sky::draw_alert(it, id(pixolletta), id(service_alert_text).state, millis());
-            }
+            const uint32_t t = millis();
+            const std::string &alert = id(service_alert_text).state;
+            const int x = idle_sky::alert_x(id(pixolletta), alert, t, it.get_width());
+            const bool alerting = x < it.get_width();
+            const bool normal = now.is_valid() && network::is_connected() && !id(tracker)->status_has_error();
+            // Messages such as "Waiting for network" still come from the stock code.
+            if (!normal || !idle_sky::TrackerAccess::draw_trips(it, id(tracker), int(id(leave_alert).state), now.timestamp, t, alerting))
+              id(tracker).draw_schedule();
+            else if (alerting)
+              it.print(x, idle_sky::BOTTOM_LINE, id(pixolletta), idle_sky::LEAVE_COLOR, TextAlign::TOP_LEFT, alert.c_str());
           }
